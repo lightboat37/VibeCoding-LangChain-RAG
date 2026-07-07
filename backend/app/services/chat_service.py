@@ -1,11 +1,19 @@
-"""聊天服务 - RAG 问答核心流程"""
+"""聊天服务 - RAG 问答核心流程（MySQL 优化版）
+
+优化：DB 操作与 SSE 流式分离，避免长时间占用连接池
+- 流式前：短事务验证会话 + 保存用户消息 + 取历史 → 立即提交
+- 流式中：仅 RAG 检索 + LLM 生成（不占用 DB 连接）
+- 流式后：短事务保存 AI 回复 + 更新标题 → 立即提交
+"""
 
 import json
-from typing import AsyncGenerator
+import asyncio
+from typing import AsyncGenerator, List
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from dashscope import Generation
 from config import settings
+from app.core.database import async_session_factory
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.user import User
@@ -34,7 +42,6 @@ AI回答：{ai_answer[:200]}
         )
         if response.status_code == 200:
             title = response.output.choices[0].message.content.strip()
-            # 清理可能的引号和多余字符
             title = title.strip('"\'').strip()
             if 2 <= len(title) <= 30:
                 return title
@@ -44,7 +51,7 @@ AI回答：{ai_answer[:200]}
 
 
 class ChatService:
-    """RAG 问答服务"""
+    """RAG 问答服务（优化版）"""
 
     @staticmethod
     async def process_chat(
@@ -53,11 +60,10 @@ class ChatService:
         conversation_id: int,
         user_message: str,
     ) -> AsyncGenerator[str, None]:
-        """
-        处理 RAG 问答 - SSE 流式返回
-        流程：保存用户消息 → 检索知识库 → LLM 流式生成 → 保存AI回答 → 流式输出
-        """
-        # 1. 验证会话归属
+        """处理 RAG 问答 - SSE 流式返回"""
+
+        # ====== 阶段 1：Pre-Stream（短事务，立即提交） ======
+        # 验证会话归属
         result = await db.execute(
             select(Conversation).where(
                 Conversation.id == conversation_id,
@@ -69,32 +75,38 @@ class ChatService:
             yield f"data: {json.dumps({'error': '会话不存在'})}\n\n"
             return
 
-        # 2. 保存用户消息
+        need_title = (conv.title == "新对话")
+
+        # 保存用户消息
         user_msg = Message(conversation_id=conversation_id, role="user", content=user_message)
         db.add(user_msg)
+        await db.flush()  # 生成 ID，使后续查询可见
 
-        # 3. 获取对话历史（用于上下文）
+        # 获取对话历史（最近 20 条，包含刚插入的用户消息）
         history_result = await db.execute(
             select(Message)
             .where(Message.conversation_id == conversation_id)
             .order_by(Message.created_at)
-            .limit(20)  # 最近20条消息
+            .limit(20)
         )
         history = list(history_result.scalars().all())
-        history.append(user_msg)  # 加上当前用户消息
 
-        # 4. 构建对话历史字符串
+        # 构建历史文本
         chat_history = []
         for msg in history:
             role_label = "用户" if msg.role == "user" else "助手"
             chat_history.append(f"{role_label}: {msg.content}")
         history_text = "\n".join(chat_history)
 
-        # 5. 检索相关知识库片段
+        # 立即提交，释放连接
+        await db.commit()
+        logger.debug(f"Pre-stream 已提交, conv_id={conversation_id}")
+
+        # ====== 阶段 2：Stream（无 DB 操作） ======
         logger.info(f"开始检索: {user_message[:50]}...")
         retrieved_docs = await retrieve_relevant_chunks(user_message, history_text)
 
-        # 6. 构建引用来源列表
+        # 构建引用来源
         sources = []
         for doc in retrieved_docs:
             sources.append({
@@ -103,37 +115,55 @@ class ChatService:
                 "score": round(float(doc.metadata.get("score", 0)), 4),
             })
 
-        # 7. 流式生成回答，边生成边通过 SSE 推送
+        # 流式生成（不占用 DB 连接）
         full_answer = ""
         async for token in generate_answer_stream(user_message, retrieved_docs, history_text):
             full_answer += token
             yield f"data: {json.dumps({'token': token})}\n\n"
 
-        # 8. 保存 AI 回答到数据库
-        ai_msg = Message(
-            conversation_id=conversation_id,
-            role="assistant",
-            content=full_answer,
-            sources=json.dumps(sources, ensure_ascii=False),
-            token_count=len(full_answer),
-        )
-        db.add(ai_msg)
-
-        # 9. 首次对话后自动生成标题
-        if conv.title == "新对话":
+        # ====== 阶段 3：Post-Stream（新短事务保存结果） ======
+        new_title = None
+        if need_title:
             try:
                 new_title = await _generate_title(user_message, full_answer)
-                if new_title:
-                    conv.title = new_title
             except Exception as e:
                 logger.warning(f"标题生成失败: {e}")
 
-        # 10. 发送引用来源和完成信号
+        # 重试保存（处理连接池瞬时耗尽）
+        saved = False
+        for save_attempt in range(2):
+            try:
+                async with async_session_factory() as post_db:
+                    ai_msg = Message(
+                        conversation_id=conversation_id,
+                        role="assistant",
+                        content=full_answer,
+                        sources=json.dumps(sources, ensure_ascii=False),
+                        token_count=len(full_answer),
+                    )
+                    post_db.add(ai_msg)
+
+                    if new_title:
+                        result = await post_db.execute(
+                            select(Conversation).where(Conversation.id == conversation_id)
+                        )
+                        c = result.scalar_one_or_none()
+                        if c:
+                            c.title = new_title
+
+                    await post_db.commit()
+                    logger.info(f"问答完成: conversation={conversation_id}, 检索到{len(sources)}条引用")
+                    saved = True
+                    break
+            except Exception as e:
+                if save_attempt == 0:
+                    await asyncio.sleep(0.5)  # 等半秒重试
+                else:
+                    logger.error(f"Post-stream 保存失败: {e}")
+
+        # 发送完成信号
         yield f"data: {json.dumps({'sources': sources})}\n\n"
-        yield f"data: {json.dumps({'done': True, 'conversation_id': conversation_id, 'title': conv.title})}\n\n"
-
-        logger.info(f"问答完成: conversation={conversation_id}, 检索到{len(sources)}条引用")
-
+        yield f"data: {json.dumps({'done': True, 'conversation_id': conversation_id, 'title': new_title or conv.title})}\n\n"
 
     @staticmethod
     async def regenerate_last_answer(
@@ -154,18 +184,6 @@ class ChatService:
             yield f"data: {json.dumps({'error': '会话不存在'})}\n\n"
             return
 
-        # 获取最后一条AI消息
-        last_ai_result = await db.execute(
-            select(Message)
-            .where(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-            )
-            .order_by(Message.created_at.desc())
-            .limit(1)
-        )
-        last_ai = last_ai_result.scalar_one_or_none()
-
         # 获取最后一条用户消息
         last_user_result = await db.execute(
             select(Message)
@@ -177,16 +195,27 @@ class ChatService:
             .limit(1)
         )
         last_user = last_user_result.scalar_one_or_none()
-
         if not last_user:
             yield f"data: {json.dumps({'error': '没有可重新生成的消息'})}\n\n"
             return
 
         # 删除最后的 AI 回答
+        last_ai_result = await db.execute(
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+            )
+            .order_by(Message.created_at.desc())
+            .limit(1)
+        )
+        last_ai = last_ai_result.scalar_one_or_none()
         if last_ai:
             await db.delete(last_ai)
 
-        # 获取历史
+        need_title = (conv.title == "新对话")
+
+        # 获取历史（不包含已删除的 AI 回复）
         history_result = await db.execute(
             select(Message)
             .where(Message.conversation_id == conversation_id)
@@ -197,15 +226,14 @@ class ChatService:
 
         chat_history = []
         for msg in history:
-            if msg.id == (last_ai.id if last_ai else -1):
-                continue
             role_label = "用户" if msg.role == "user" else "助手"
             chat_history.append(f"{role_label}: {msg.content}")
         history_text = "\n".join(chat_history)
 
-        # 检索和生成
-        retrieved_docs = await retrieve_relevant_chunks(last_user.content, history_text)
+        await db.commit()
 
+        # Stream（无 DB）
+        retrieved_docs = await retrieve_relevant_chunks(last_user.content, history_text)
         sources = []
         for doc in retrieved_docs:
             sources.append({
@@ -219,23 +247,35 @@ class ChatService:
             full_answer += token
             yield f"data: {json.dumps({'token': token})}\n\n"
 
-        ai_msg = Message(
-            conversation_id=conversation_id,
-            role="assistant",
-            content=full_answer,
-            sources=json.dumps(sources, ensure_ascii=False),
-            token_count=len(full_answer),
-        )
-        db.add(ai_msg)
-
-        # 标题生成
-        if conv.title == "新对话":
+        # Post-stream 保存
+        new_title = None
+        if need_title:
             try:
                 new_title = await _generate_title(last_user.content, full_answer)
-                if new_title:
-                    conv.title = new_title
             except Exception as e:
                 logger.warning(f"标题生成失败: {e}")
+
+        async with async_session_factory() as post_db:
+            try:
+                ai_msg = Message(
+                    conversation_id=conversation_id,
+                    role="assistant",
+                    content=full_answer,
+                    sources=json.dumps(sources, ensure_ascii=False),
+                    token_count=len(full_answer),
+                )
+                post_db.add(ai_msg)
+                if new_title:
+                    r = await post_db.execute(
+                        select(Conversation).where(Conversation.id == conversation_id)
+                    )
+                    c = r.scalar_one_or_none()
+                    if c:
+                        c.title = new_title
+                await post_db.commit()
+            except Exception as e:
+                await post_db.rollback()
+                logger.error(f"Post-stream 保存失败: {e}")
 
         yield f"data: {json.dumps({'sources': sources})}\n\n"
         yield f"data: {json.dumps({'done': True})}\n\n"

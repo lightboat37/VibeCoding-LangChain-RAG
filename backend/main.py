@@ -41,6 +41,18 @@ async def lifespan(app: FastAPI):
     get_kb_collection()
     logger.info(f"ChromaDB 向量库已就绪")
 
+    # 压力测试 Mock 模式
+    if settings.STRESS_TEST_MODE:
+        import os as _os
+        _mock_file = _os.path.join(_os.path.dirname(__file__), "tests", "load", "mock_dashscope.py")
+        if _os.path.exists(_mock_file):
+            import importlib.util as _util
+            _spec = _util.spec_from_file_location("mock_dashscope", _mock_file)
+            _mock = _util.module_from_spec(_spec)
+            _spec.loader.exec_module(_mock)
+            _mock.install()
+            logger.info("[MOCK] STRESS_TEST_MODE: DashScope API Mock 已启用")
+
     # 验证 API Key
     if settings.DASHSCOPE_API_KEY == "your_api_key_here":
         logger.warning("⚠ 请在 .env 文件中配置 DASHSCOPE_API_KEY!")
